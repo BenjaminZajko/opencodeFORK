@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
+import { builtPrivately, completeRecord, matchesPrivateBuild } from './private-build.mjs'
 
 const repository = 'BenjaminZajko/opencodeFORK'
 const origin = 'https://olivecode.dev'
 const targets = ['macOS-arm64', 'macOS-x64', 'Windows-x64', 'Windows-arm64', 'Linux-x64', 'Linux-arm64', 'Linux-x64-musl', 'Linux-arm64-musl']
-const nativeTargets = ['darwin-arm64', 'darwin-x64-baseline', 'windows-x64-baseline', 'windows-arm64', 'linux-x64-baseline', 'linux-arm64', 'linux-x64-baseline-musl', 'linux-arm64-musl']
 
 // Only public metadata and small text files are downloaded. No installer is executed.
 export async function checkPublicDownloads({ request = fetch, token = process.env.GITHUB_TOKEN } = {}) {
@@ -37,10 +37,11 @@ export async function checkPublicDownloads({ request = fetch, token = process.en
     return result.body
   }
   const proof = JSON.parse(await smallAsset('release-verification.json'))
-  if (proof.repository !== repository || proof.tag !== release.tag_name || proof.nativeTestsPassed !== true || !/^[a-f0-9]{40}$/.test(proof.commit ?? '') || release.target_commitish !== proof.commit || !Number.isSafeInteger(proof.runID) || proof.runID <= 0 || !Array.isArray(proof.targets) || nativeTargets.some(target => !proof.targets.includes(target))) throw Error('Release native-test record is incomplete or mismatched.')
-  const run = JSON.parse((await text(`https://api.github.com/repos/${repository}/actions/runs/${proof.runID}`, true)).body)
-  if (run.status !== 'completed' || run.conclusion !== 'success' || run.head_sha !== proof.commit || run.path !== '.github/workflows/olivecode-preview.yml' || run.repository?.full_name !== repository || !(run.event === 'workflow_dispatch' || (run.event === 'push' && /^codex\/release-[a-z0-9.-]+$/.test(run.head_branch ?? '')))) throw Error('Native release workflow has not passed for this release.')
-  checks.push('Public release and successful eight-platform native workflow')
+  if (!completeRecord(proof, release.tag_name) || (builtPrivately(proof) ? !matchesPrivateBuild(release.assets, proof) : release.target_commitish !== proof.commit)) throw Error('Release native-test record is incomplete or mismatched.')
+  // A private build cannot be read by visitors. Its record names the hash of every published file instead.
+  const run = builtPrivately(proof) ? undefined : JSON.parse((await text(`https://api.github.com/repos/${repository}/actions/runs/${proof.runID}`, true)).body)
+  if (run && (run.status !== 'completed' || run.conclusion !== 'success' || run.head_sha !== proof.commit || run.path !== '.github/workflows/olivecode-preview.yml' || run.repository?.full_name !== repository || !(run.event === 'workflow_dispatch' || (run.event === 'push' && /^codex\/release-[a-z0-9.-]+$/.test(run.head_branch ?? ''))))) throw Error('Native release workflow has not passed for this release.')
+  checks.push(run ? 'Public release and successful eight-platform native workflow' : 'Public files match the hashes in the release record')
   for (const [name, route] of [['install.sh', '/install'], ['install.ps1', '/install.ps1']]) {
     const published = await smallAsset(name)
     const live = await text(origin + route)
@@ -60,7 +61,7 @@ export async function checkPublicDownloads({ request = fetch, token = process.en
   const build = JSON.parse((await text(origin + '/build-info.json')).body)
   if (build.origin !== origin || build.environment !== 'production' || build.downloads !== 'verified-release') throw Error('Website downloads are not enabled for production.')
   checks.push('Production website downloads enabled')
-  return { checkedAt: new Date().toISOString(), tag: release.tag_name, commit: proof.commit, runID: proof.runID, checks, limitations: 'Checks archive availability, size and published checksum metadata; does not download or execute all archives, verify code signing, or exercise interactive app/provider tasks.' }
+  return { checkedAt: new Date().toISOString(), tag: release.tag_name, commit: proof.commit, runID: proof.runID, checks, limitations: (run ? '' : 'The release record names a private build, which this public check cannot see and did not check. ') + 'Checks archive availability, size and published checksum metadata; does not download or execute all archives, verify code signing, or exercise interactive app/provider tasks.' }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
